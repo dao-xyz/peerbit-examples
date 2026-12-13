@@ -2017,10 +2017,10 @@ intended edits and version heads independently. An exact read and the list
 of versions selected for disposal can both miss an unindexed version.
 
 Before permanently deleting a machine's Peerbit state, obtain persisted
-delivery receipts for the captured recoverable head closure. The closure
-contains every current naming head (including tombstones and conflicts), every
-current file-version head, every distinct chunk those versions reference, and
-every current trusted-writer log entry (live grants and revocation tombstones).
+delivery receipts for the captured recoverable head closure. This covers the
+current naming and file-version heads in the local document index (including
+tombstones and conflicts), every distinct chunk those versions reference,
+and every current trusted-writer log entry (live grants and revocation tombstones).
 It does not preserve already superseded filesystem history or control
 manifests:
 
