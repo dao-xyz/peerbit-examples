@@ -16020,11 +16020,14 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
         const step = <T>(promise: Promise<T>) =>
             this.awaitDisposalStep(promise, fence, deadline, context);
         const ledger = this.localWrites ?? new Map();
-        const walked = new Set<string>();
         const progress = { confirmedEntries: 0, receiptBatches: 0 };
         // One pass over the ledger; it returns early to start over.
         const pass = async () => {
-            let level = [...ledger.values()].map((w) => w.nodeId) as string[];
+            // A save arriving during the walk needs its own pass. Even a
+            // previously visited node may have moved to another directory.
+            const writes = new Map(ledger);
+            const walked = new Set<string>();
+            let level = [...writes.values()].map((w) => w.nodeId) as string[];
             while (
                 (level = [...new Set(level)].filter(
                     (id) => id && id !== ROOT_NODE_ID && !walked.has(id)
@@ -16034,8 +16037,12 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                 const states = await step(this.namingStatesForNodes(level));
                 level = [];
                 for (const { nodeId, heads, winner } of states.values()) {
-                    for (const { id } of heads)
-                        if (!ledger.has(id)) ledger.set(id, { nodeId });
+                    for (const { id } of heads) {
+                        if (ledger.has(id)) continue;
+                        const name = { nodeId };
+                        ledger.set(id, name);
+                        writes.set(id, name);
+                    }
                     level.push(winner.parentId);
                 }
             }
@@ -16043,7 +16050,6 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
             // name it, and the next pass resolves again.
             const joined = this.replicationEvent!;
             const restart = this.localWritesRestart!.signal;
-            const writes = new Map(ledger);
             const ids = [...writes.keys()];
             const refs: Array<
                 DisposalEntryRef & { order: number; size: number }
