@@ -87,10 +87,10 @@ important for any deployment with more than one writer:
 - **Garbage collection does not guarantee disk-space reclamation.**
   Normal GC retires version, naming, and chunk entries from Peerbit Documents;
   `reclaimedChunkBytes` accounts for logically retired chunk payloads, not
-  measured filesystem bytes. The current interface does not promise that the
-  underlying block store compacts or physically releases those bytes. Snapshot
-  segment reclamation is a separate raw-block operation and runs only under the
-  explicit `store-exclusive` lifetime assertion described below.
+  measured filesystem bytes. Deletion markers can accumulate in the replication
+  log even with `keepVersions: 1`. Snapshot segment reclamation is a separate
+  raw-block operation that requires the explicit `store-exclusive` lifetime
+  assertion described below.
 - **Filename portability is mostly the caller's policy.** Library paths are
   compared as case-sensitive JavaScript strings after backslashes become path
   separators, empty and `.` components are removed, and `..` is resolved. Shared
@@ -1988,11 +1988,15 @@ const status = await other.awaitChangeset("turn-42", {
 // the whole turn; readFile may still fetch bytes remotely).
 ```
 
-`complete` means every member was **admitted on this replica** — not that
-members are the visible winners (concurrent writes may supersede), and
-not global completeness. Retrying a crashed batch under the same
-`changesetId` is safe: no-op entries adopt the young documents that
-already satisfy them, so the retry's manifest certifies the real turn.
+`complete` covers **admission of the listed members on this replica**.
+Concurrent writes can supersede them. A repeated batch can include recent
+documents that already satisfy its no-op entries in the new manifest.
+
+**After a crash**, a version can be in the local log but missing from the
+document index. Reusing `changesetId` can create a second version with the
+same parent. Another peer replaying the log can see both heads even when
+the retry's manifest is complete and the file bytes match.
+
 Manifest-scoped barriers cannot be satisfied or extended by any other
 writer (member ids are unguessable and inner-signed); the unscoped form
 spans all known manifests for the id (set-union semantics) and is
@@ -2008,8 +2012,12 @@ once their local arrival age exceeds the retention window.
 
 ## Preparing a machine for disposal
 
-Before permanently deleting a machine's Peerbit state, fence the filesystem's
-captured recoverable head closure with persisted delivery receipts. The closure
+If a write was interrupted, keep the source until you can reconcile the
+intended edits and version heads independently. An exact read and the list
+of versions selected for disposal can both miss an unindexed version.
+
+Before permanently deleting a machine's Peerbit state, obtain persisted
+delivery receipts for the captured recoverable head closure. The closure
 contains every current naming head (including tombstones and conflicts), every
 current file-version head, every distinct chunk those versions reference, and
 every current trusted-writer log entry (live grants and revocation tombstones).
@@ -2192,7 +2200,6 @@ Fleet caveats:
   If a contended publisher is cancelled after putting a segment but before
   recording its intent, the untracked block is retained safely but can consume
   space.
-- Generations published before this feature were never recorded and are
-  permanently exempt (the positive-record safety rule): a one-time bloat
-  that stops growing. Wipe the block store and re-replicate to reclaim
-  it.
+- Generations published before this feature lack a ledger record and are
+  permanently exempt. Preserve the store unless every consumer of its blocks
+  has an independently verified recovery path.
