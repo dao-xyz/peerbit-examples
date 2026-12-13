@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Peerbit } from "peerbit";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     FileVersion,
     openSharedFs,
@@ -28,6 +28,7 @@ describe("persistLocalWrites", () => {
     };
 
     afterEach(async () => {
+        vi.restoreAllMocks();
         await Promise.allSettled([...peers].map((peer) => peer.stop()));
         peers.clear();
         for (const directory of directories.splice(0)) {
@@ -215,31 +216,98 @@ describe("persistLocalWrites", () => {
         expect(source.pendingLocalWrites().entries).toBe(0);
     });
 
-    it("fences the names a path resolves through, an earlier session's too", async () => {
-        const writerPeer = await createPeer("writer");
-        // An earlier session, alone, makes /dir and ends without a fence.
-        const earlier = await open(writerPeer, "writer");
-        const address = earlier.address!;
-        await earlier.mkdir("/dir");
-        await earlier.program.close();
+    it("includes the new path after a remote move and another local save during receipts", async () => {
+        const { source, other } = await pair();
+        const { log, index } = source.program.entries;
+        const timeout = WAIT_TIMEOUT_MS;
+        const { nodeId } = await source.writeFile("/old", "first");
+        await source.persistLocalWrites({ timeout });
+        await source.writeFile("/old", "second");
 
-        const receiverPeer = await createPeer("receiver");
-        await writerPeer.dial(receiverPeer);
-        const writer = await open(writerPeer, "writer", address);
-        const receiver = await open(receiverPeer, "receiver", address);
-        await untilReplicaSeen(writer);
-        const before = writer.pendingLocalWrites().entries;
-        await writer.writeFile("/dir/new.txt", "new");
-        expect(writer.pendingLocalWrites().entries).toBe(before + 3);
-        // /dir's name too, though no write of this session made it.
-        expect(
-            await writer.persistLocalWrites({ timeout: WAIT_TIMEOUT_MS })
-        ).toBe(before + 4);
-        await writerPeer.stop();
-        expect(
-            new TextDecoder().decode(await receiver.readFile("/dir/new.txt"))
-        ).toBe("new");
+        let savedId: string | undefined;
+        const deliver = log.deliverPersistedEntries.bind(log);
+        const receipts = vi
+            .spyOn(log, "deliverPersistedEntries")
+            .mockImplementationOnce(async (...args) => {
+                await deliver(...args);
+                // This pass already walked the old path. The next save needs both new names.
+                await other.mkdir("/dir");
+                await other.rename("/old", "/dir/new");
+                await other.persistLocalWrites({ timeout });
+                const saved = await source.writeFile("/dir/new", "third", {
+                    expectedNodeId: nodeId,
+                });
+                savedId = saved.id;
+            });
+        await source.persistLocalWrites({ timeout });
+
+        const rows = await index
+            .iterate({}, { local: true, remote: false, resolve: false })
+            .all();
+        const moved = rows.filter(
+            (row) =>
+                row.kind === "naming" && row.authorKey === other.localPublicKey
+        );
+        expect(moved.map((row) => row.name).sort()).toEqual(["dir", "new"]);
+        const sent = receipts.mock.calls.flatMap(([entries]) =>
+            entries.map((entry) => entry.hash)
+        );
+        expect(savedId).toBeDefined();
+        expect(sent).toContain(
+            rows.find((row) => row.id === savedId)?.__context.head
+        );
+        expect(sent).toEqual(
+            expect.arrayContaining(moved.map((row) => row.__context.head))
+        );
+        expect(source.pendingLocalWrites().entries).toBe(0);
     });
+
+    it.each(["before", "during"] as const)(
+        "fences an earlier session's parent for a write %s the naming walk",
+        async (when) => {
+            const writerPeer = await createPeer("writer");
+            // An earlier session, alone, makes /dir and ends without a fence.
+            const earlier = await open(writerPeer, "writer");
+            const address = earlier.address!;
+            await earlier.mkdir("/dir");
+            await earlier.program.close();
+
+            const receiverPeer = await createPeer("receiver");
+            await writerPeer.dial(receiverPeer);
+            const writer = await open(writerPeer, "writer", address);
+            const receiver = await open(receiverPeer, "receiver", address);
+            await untilReplicaSeen(writer);
+            if (when === "during") await writer.mkdir("/unrelated");
+            const before = writer.pendingLocalWrites().entries;
+            if (when === "before") {
+                await writer.writeFile("/dir/new.txt", "new");
+                expect(writer.pendingLocalWrites().entries).toBe(before + 3);
+            } else {
+                const program = writer.program as any;
+                const walk = program.namingStatesForNodes.bind(program);
+                vi.spyOn(
+                    program,
+                    "namingStatesForNodes"
+                ).mockImplementationOnce(async (...args) => {
+                    const states = await walk(...args);
+                    await writer.writeBatch([
+                        { path: "/dir/new.txt", content: "new" },
+                    ]);
+                    return states;
+                });
+            }
+            // /dir's name too, though no write of this session made it.
+            expect(
+                await writer.persistLocalWrites({ timeout: WAIT_TIMEOUT_MS })
+            ).toBe(before + 4);
+            await writerPeer.stop();
+            expect(
+                new TextDecoder().decode(
+                    await receiver.readFile("/dir/new.txt")
+                )
+            ).toBe("new");
+        }
+    );
 
     it("fails at once without a timeout when no replica can acknowledge, listing what is left", async () => {
         const alone = await open(await createPeer("alone"), "alone");
