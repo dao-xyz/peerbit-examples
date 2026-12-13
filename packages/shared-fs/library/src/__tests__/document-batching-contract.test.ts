@@ -172,6 +172,14 @@ describe.each(["anonymous", "root-key"] as const)(
                     expect(await fs.versions(path)).toHaveLength(1);
                 }
 
+                const authorize = vi.spyOn(
+                    fs.program as unknown as {
+                        canPerformEntry(op: {
+                            value: FileVersion;
+                        }): Promise<boolean>;
+                    },
+                    "canPerformEntry"
+                );
                 const required = await fs.program.entries.putMany(docs, {
                     unique: true,
                     ...targetOptions,
@@ -179,6 +187,10 @@ describe.each(["anonymous", "root-key"] as const)(
                 });
                 expect(sequential).not.toHaveBeenCalled();
                 expect(independent).toHaveBeenCalledTimes(1);
+                expect(authorize.mock.calls.map(([op]) => op.value.id)).toEqual(
+                    docs.map((doc) => doc.id)
+                );
+                authorize.mockRestore();
                 expect(required.entries).toHaveLength(docs.length);
                 const hashes = required.entries.map((entry) => entry.hash);
                 expect((await localState(fs)).logHashes).toEqual(

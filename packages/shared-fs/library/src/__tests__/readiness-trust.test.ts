@@ -1833,10 +1833,11 @@ describe("readiness trust scope (in-process)", () => {
                 missing: missingFromTap(joiner.fs, firstRows),
                 status: readinessOf(joiner.fs)!,
             }));
-            const outcome = Promise.race([ready, failed]);
-            await joiner.peer.dial(holderPeer);
-            const flip = await within(
-                outcome,
+            const [, flip] = await within(
+                Promise.all([
+                    joiner.peer.dial(holderPeer),
+                    Promise.race([ready, failed]),
+                ]),
                 120_000,
                 "J ready after the old CUT"
             );
