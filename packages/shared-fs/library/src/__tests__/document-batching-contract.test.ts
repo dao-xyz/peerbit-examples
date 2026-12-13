@@ -44,16 +44,8 @@ const localState = async (fs: SharedFsHandle) => ({
         .sort(),
 });
 
-/**
- * Released-consumer reproducer, not a successful required-batching integration.
- * Shared-fs retains its real custom canPerform callback in both modes. Explicit
- * target: "none" and the default target are distinct unsupported configurations;
- * their comparison alone does not establish which fast-path condition rejected.
- *
- * The fixture has already written chunks, versions and naming records. Empty
- * evidence and retrySafe below describe ONLY the subsequent Documents call,
- * not whole-filesystem atomicity, replay safety, or persisted remote receipts.
- */
+// Exercise Documents with the real shared-fs policy. Local commit evidence
+// covers only the individual putMany call, never remote durability.
 describe.each(["anonymous", "root-key"] as const)(
     "shared fs released required-batching contract (%s)",
     (auth) => {
@@ -73,7 +65,7 @@ describe.each(["anonymous", "root-key"] as const)(
             },
             { label: "default target", targetOptions: {} },
         ])(
-            "rejects $label before append without a fallback",
+            "requires independent writes and preserves input order for $label",
             async ({ targetOptions }) => {
                 peer = await Peerbit.create();
                 const fs = await openSharedFs({
@@ -139,10 +131,10 @@ describe.each(["anonymous", "root-key"] as const)(
                 expect(before.indexedIds.length).toBeGreaterThan(0);
                 expect(before.logHashes.length).toBeGreaterThan(0);
 
+                // Both targets require an explicit assertion of independent keys.
                 let failure: unknown;
                 try {
                     await fs.program.entries.putMany(docs, {
-                        unique: true,
                         ...targetOptions,
                         batching: "required",
                     });
@@ -180,16 +172,25 @@ describe.each(["anonymous", "root-key"] as const)(
                     expect(await fs.versions(path)).toHaveLength(1);
                 }
 
-                // The SAME nonempty, unique documents are valid under the real
-                // callback. Omitting the requirement preserves sequential fallback.
-                const legacy = await fs.program.entries.putMany(docs, {
+                const required = await fs.program.entries.putMany(docs, {
                     unique: true,
                     ...targetOptions,
+                    batching: "required",
                 });
-                expect(legacy.entries).toHaveLength(docs.length);
-                expect(sequential).toHaveBeenCalledTimes(1);
-                expect(independent).not.toHaveBeenCalled();
-                for (const doc of docs) {
+                expect(sequential).not.toHaveBeenCalled();
+                expect(independent).toHaveBeenCalledTimes(1);
+                expect(required.entries).toHaveLength(docs.length);
+                const hashes = required.entries.map((entry) => entry.hash);
+                expect((await localState(fs)).logHashes).toEqual(
+                    [...before.logHashes, ...hashes].sort()
+                );
+                for (const [index, doc] of docs.entries()) {
+                    const row = await fs.program.entries.index.get(doc.id, {
+                        local: true,
+                        remote: false,
+                        resolve: false,
+                    });
+                    expect(row?.__context.head).toBe(hashes[index]);
                     const stored = await fs.program.entries.index.get(doc.id, {
                         local: true,
                         remote: false,
@@ -198,6 +199,17 @@ describe.each(["anonymous", "root-key"] as const)(
                     expect(stored).toBeInstanceOf(FileVersion);
                     expect(serialize(stored!)).toEqual(serialize(doc));
                 }
+                // Unflagged puts with a JS policy still take the sequential path.
+                const next = docs.map((doc, i) =>
+                    forkVersion(doc, docs.length + i)
+                );
+                const legacy = await fs.program.entries.putMany(next, {
+                    unique: true,
+                    ...targetOptions,
+                });
+                expect(legacy.entries).toHaveLength(next.length);
+                expect(sequential).toHaveBeenCalledTimes(1);
+                expect(independent).toHaveBeenCalledTimes(1);
                 sequential.mockRestore();
                 independent.mockRestore();
 
@@ -215,7 +227,7 @@ describe.each(["anonymous", "root-key"] as const)(
                     expect(decode(await fs.readFile(path))).toBe(
                         `legacy ${index}`
                     );
-                    expect(await fs.versions(path)).toHaveLength(3);
+                    expect(await fs.versions(path)).toHaveLength(4);
                 }
                 expect(backend._optionCanPerform).toBe(canPerform);
                 await assertAuthorization();
