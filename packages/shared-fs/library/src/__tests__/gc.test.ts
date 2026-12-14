@@ -1,5 +1,5 @@
 import { Peerbit } from "peerbit";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     DEFAULT_FILE_CHUNK_SIZE,
     openSharedFs,
@@ -335,6 +335,68 @@ describe("shared fs garbage collection", () => {
         fakeNow += 40 * DAY_MS;
         await fastGc({ keepVersions: 1 });
         expect(decode(await fs.readFile("/phoenix.txt"))).toBe("rise again");
+    });
+
+    it("checks a referenced chunk during GC without loading its log entry", async () => {
+        const bytes = patternedBytes(DEFAULT_FILE_CHUNK_SIZE);
+        await fs.writeFile("/live.bin", bytes);
+        const docs = fs.program.entries;
+        const row = await docs.index.get(chunkIdForBytes(bytes), {
+            local: true,
+            remote: false,
+            resolve: false,
+        });
+        const head = row!.__context.head;
+        const single = vi.spyOn(docs.log.log, "get");
+        const reads = vi.spyOn(docs.log.log, "getMany");
+        try {
+            fakeNow += 4 * DAY_MS;
+            const report = await fastGc();
+            expect(report.deletedChunks).toBe(0);
+            expect(report.healedChunks).toBe(0);
+            expect(report.damagedNodeIds).toEqual([]);
+            expect(single.mock.calls.map(([id]) => id)).not.toContain(head);
+            expect(reads.mock.calls.flatMap(([ids]) => ids)).not.toContain(
+                head
+            );
+        } finally {
+            single.mockRestore();
+            reads.mockRestore();
+        }
+        expect(await fs.readFile("/live.bin")).toEqual(bytes);
+    });
+
+    it("aborts GC if a chunk reference probe returns an incomplete empty page", async () => {
+        await fs.writeFile("/live.txt", "keep");
+        fakeNow += 4 * DAY_MS;
+        const index = fs.program.entries.index.index;
+        const iterate = index.iterate.bind(index);
+        const close = vi.fn(async () => {});
+        const probe = vi
+            .spyOn(index, "iterate")
+            .mockImplementation((request: any, options) => {
+                if (
+                    request?.query?.some?.(
+                        (q: any) => q.key?.[0] === "chunkRefs"
+                    )
+                ) {
+                    return {
+                        next: async () => [],
+                        done: () => false,
+                        close,
+                    } as any;
+                }
+                return iterate(request, options);
+            });
+        const before = fs.program.entries.log.log.length;
+        try {
+            await expect(fastGc()).rejects.toMatchObject({ code: "EIO" });
+            expect(close).toHaveBeenCalledOnce();
+            expect(fs.program.entries.log.log.length).toBe(before);
+        } finally {
+            probe.mockRestore();
+        }
+        expect(decode(await fs.readFile("/live.txt"))).toBe("keep");
     });
 
     it("Guard D resurrects a chunk that is still referenced by a live version", async () => {

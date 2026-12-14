@@ -963,11 +963,12 @@ describe("shared fs durable machine disposal", () => {
             releaseChunkQuery = resolve;
         });
         const iterateSpy = vi
-            .spyOn(fs.program.entries.index, "iterate")
+            .spyOn(fs.program.entries.index.index, "iterate")
             .mockImplementationOnce(
                 () =>
                     ({
                         next: () => stalledChunkQuery,
+                        done: () => true,
                         close: async () => {},
                     }) as any
             );
