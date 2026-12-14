@@ -1064,12 +1064,15 @@ Explicit garbage collection retires eligible logical history:
 `collectGarbage()` / `peerbit-fs gc` retires superseded versions (keeping the
 newest K, everything recent, all conflict heads, the version a metadata merge
 needs, and anything a delete-vs-edit conflict may need), compacts settled
-naming histories, and deletes chunks no surviving version references. Safety
-over speed: winners never change (depths are stored, not recomputed), a
-two-run ledger barrier keeps a freshly-synced replica from collecting anything,
-every replica resurrects removed documents it still needs, and writers
-re-verify chunk presence after every save. Version and
-naming GC retire index rows and reduce per-operation CPU. Chunk GC retires
+naming histories, and deletes chunks with no surviving reference **visible
+to the collector**. A disconnected writer can reuse those bytes. A writer
+with its repair guard armed can restore a chunk if it sees the new version
+before the deletion. If the version arrives later, or on a reader without
+that guard, an exact offline read can fail with `EIO` even after reopening.
+Keep the source until you verify exact reads and `prepareForDisposal()`
+succeeds.
+
+Version and naming GC retire index rows and reduce per-operation CPU. Chunk GC retires
 unreferenced chunk documents, and `reclaimedChunkBytes` reports their logical
 payload size; neither is a measurement or guarantee of physical block-store or
 filesystem-byte reclamation. Purges and chunk retirement always take effect on
@@ -1411,9 +1414,12 @@ a degraded mode: directory times then move only on the mount's own creates,
 changes. When the mount stops, call the backend's `drain()` first: it
 releases every open descriptor as a close would, so bytes still buffered in
 open files are committed. Then `persistLocalWrites()` on the filesystem
-handle can wait until another replica holds what this open wrote, and
-`dispose()` unsubscribes (both backend methods are optional on the
-`SharedFsMountBackend` type, so existing implementations stay valid). The `servedLimit` option bounds how many listed
+handle can wait until another replica holds what this open wrote. Run one
+wait at a time per open. An overlapping call rejects with `EINVAL`. A missing
+chunk required by a pending version fails the wait. Keep the source, recover
+the chunk and repeat the wait. `dispose()` unsubscribes. Both `drain()` and
+`dispose()` are optional on `SharedFsMountBackend`.
+The `servedLimit` option bounds how many listed
 names the mount remembers for that (default 262,144); forgetting one moves
 its directory's time instead.
 
