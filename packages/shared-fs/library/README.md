@@ -1069,8 +1069,7 @@ to the collector**. A disconnected writer can reuse those bytes. A writer
 with its repair guard armed can restore a chunk if it sees the new version
 before the deletion. If the version arrives later, or on a reader without
 that guard, an exact offline read can fail with `EIO` even after reopening.
-Keep the source until you verify exact reads and `prepareForDisposal()`
-succeeds.
+Keep the source until you [verify recovery](#preparing-a-machine-for-disposal).
 
 Version and naming GC retire index rows and reduce per-operation CPU. Chunk GC retires
 unreferenced chunk documents, and `reclaimedChunkBytes` reports their logical
@@ -2018,6 +2017,11 @@ once their local arrival age exceeds the retention window.
 
 ## Preparing a machine for disposal
 
+**Keep the source until you verify recovery on the intended replicas.**
+`safeToDispose: true` reports per-entry persistence. A replica can store the
+signed bytes yet lack the chunk in its document index after a concurrent GC
+deletion. This can leave current files unreadable even after restart.
+
 If a write was interrupted, keep the source until you can reconcile the
 intended edits and version heads independently. An exact read and the list
 of versions selected for disposal can both miss an unindexed version.
@@ -2035,7 +2039,7 @@ const result = await fs.prepareForDisposal({
     minAcks: 1,
     timeout: 120_000,
 });
-// result.safeToDispose === true
+// Receipts cover the captured entries. Verify recovery separately.
 ```
 
 For a mounted filesystem, stop new writes first and use the CLI barrier before
@@ -2045,8 +2049,14 @@ disposing of the machine or deleting its state:
 # In the original mount terminal, send Ctrl-C/SIGTERM and wait for
 # `peerbit-fs mount` to finish its clean shutdown.
 peerbit-fs prepare-disposal "$ADDRESS" --min-acks 1
-# Only after both commands exit successfully, dispose of the machine or its state.
+# Keep the source intact during recovery checks.
 ```
+
+With writes and trust changes still stopped, reopen each intended recovery
+replica offline with `remoteChunkFetch: false`. Check names, conflict heads,
+writer permissions and the expected version IDs and bytes. Use `readVersion`
+for specific versions so a fallback read cannot hide missing data. If a check
+fails or you cannot verify a complete recovery copy, retain the source.
 
 `peerbit-fs unmount "$MOUNTPOINT"` (Linux and macOS) detaches the OS
 mountpoint, and the `peerbit-fs mount` process serving it then stops as on
@@ -2097,8 +2107,8 @@ The portable durability campaign also exercises the operational boundary: it
 forces the three authenticated replica instances to terminate without
 `Peerbit.stop()` immediately after a persisted `minAcks: 2` result, deletes the
 source directory, and reopens each acknowledged custodian alone with remote
-chunk fetching disabled. That proves recovery after application-process death
-on the tested disk backend. It does not emulate a kernel/host power cut or
+chunk fetching disabled. This checks recovery for that workload on the
+tested disk backend. It does not emulate a kernel/host power cut or
 storage-controller cache loss; those require a VM or hardware power-fault
 campaign whose storage stack is configured and observed explicitly.
 

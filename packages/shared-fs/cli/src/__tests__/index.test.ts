@@ -2728,6 +2728,12 @@ describe("peerbit-fs cli", () => {
             preparation: "none",
             shutdown: "none",
         },
+        {
+            label: "human output",
+            preparation: "none",
+            shutdown: "none",
+            human: true,
+        },
         { label: "shutdown only", preparation: "none", shutdown: "error" },
         { label: "preparation only", preparation: "error", shutdown: "none" },
         {
@@ -2752,7 +2758,8 @@ describe("peerbit-fs cli", () => {
         },
     ] as const)(
         "reports disposal correctly for $label",
-        async ({ preparation, shutdown }) => {
+        async ({ preparation, shutdown, ...options }) => {
+            const json = !("human" in options);
             const directory = await fs.mkdtemp(
                 path.join(os.tmpdir(), "peerbit-shared-fs-cli-disposal-")
             );
@@ -2836,7 +2843,7 @@ describe("peerbit-fs cli", () => {
                     address,
                     "--directory",
                     directory,
-                    "--json",
+                    ...(json ? ["--json"] : []),
                 ]).then(
                     () => ({ ok: true as const }),
                     (error) => ({ ok: false as const, error })
@@ -2846,6 +2853,13 @@ describe("peerbit-fs cli", () => {
                 expect((await fs.stat(directory)).isDirectory()).toBe(true);
                 if (preparation === "none" && shutdown === "none") {
                     expect(result.ok).toBe(true);
+                    if (!json) {
+                        const output = log.mock.calls.flat().join("\n");
+                        expect(output).toContain("persisted-per-entry");
+                        expect(output).toContain("verify offline recovery");
+                        expect(output).not.toContain("safe-to-dispose: true");
+                        return;
+                    }
                     expect(log).toHaveBeenCalledTimes(1);
                     expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
                         safeToDispose: true,
