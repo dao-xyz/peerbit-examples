@@ -3371,6 +3371,12 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
     private disposalPreparationRunningGeneration: number | undefined;
     /** persistLocalWrites: this open's own writes by entry id. */
     private localWrites?: Map<string, { nodeId?: string }>;
+    private persistingGeneration?: number;
+    /** A chunk may have its receipt before the version that needs it. */
+    private localChunkReceipts = new Map<
+        string,
+        { hash: string; minAcks: number }
+    >();
     private remoteReplicaSeen?: boolean;
     private replicationEvent?: Promise<void>;
     private localWritesRestart?: AbortController;
@@ -4321,6 +4327,7 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
         // persistLocalWrites state. Program events outlive open(), so
         // replicas are tracked from before the store opens.
         this.localWrites = new Map();
+        this.localChunkReceipts = new Map();
         this.remoteReplicaSeen = false;
         const selfKey = this.node.identity.publicKey;
         let wake = () => {};
@@ -4452,9 +4459,12 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
             // is no head now, so no replica confirms it, and no removal is
             // listed for it.
             let restart = false;
-            for (const value of removed)
+            for (const value of removed) {
                 restart = !!this.localWrites?.delete(value?.id) || restart;
+                restart = this.localChunkReceipts.delete(value?.id) || restart;
+            }
             for (const value of added) {
+                restart = this.localChunkReceipts.delete(value?.id) || restart;
                 restart ||= !!this.localWrites?.has(value?.id);
                 // persistLocalWrites: this key's entries and the chunks its
                 // versions name (shared by content, maybe appended elsewhere).
@@ -15549,6 +15559,24 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
         return { id: raw.id, hash };
     }
 
+    private disposalChunkRefs(raw: IndexableSharedFsEntry): string[] {
+        if (!Array.isArray(raw.chunkRefs)) {
+            throw new SharedFsError(
+                "EIO",
+                `Cannot fence file-version head ${raw.id}: its chunk references are unavailable`
+            );
+        }
+        for (const id of raw.chunkRefs) {
+            if (typeof id !== "string" || id.length === 0) {
+                throw new SharedFsError(
+                    "EIO",
+                    `Cannot fence file-version head ${raw.id}: it contains an invalid chunk reference`
+                );
+            }
+        }
+        return raw.chunkRefs;
+    }
+
     /**
      * Capture the current recoverable state: every naming head (including
      * tombstones and conflicts), every content head, every distinct chunk
@@ -15623,21 +15651,7 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                     );
                 }
                 versions.push(this.disposalEntryRef(raw, "file-version head"));
-                if (!Array.isArray(raw.chunkRefs)) {
-                    throw new SharedFsError(
-                        "EIO",
-                        `Cannot fence file-version head ${head.id}: its chunk references are unavailable`
-                    );
-                }
-                for (const chunkId of raw.chunkRefs) {
-                    if (typeof chunkId !== "string" || chunkId.length === 0) {
-                        throw new SharedFsError(
-                            "EIO",
-                            `Cannot fence file-version head ${head.id}: it contains an invalid chunk reference`
-                        );
-                    }
-                    chunkIds.add(chunkId);
-                }
+                for (const id of this.disposalChunkRefs(raw)) chunkIds.add(id);
             }
         }
 
@@ -16004,7 +16018,7 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
      * open and the naming heads its paths resolve through (whoever wrote
      * them), until none is left; arrivals do not fail it. Resolves with the
      * count acknowledged. With a timeout, no remote leader means waiting for
-     * one until the deadline.
+     * one until the deadline. Only one call may drain this open's ledger.
      */
     async persistLocalWrites(
         options: Partial<PrepareForDisposalOptions> = {}
@@ -16016,13 +16030,21 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
         };
         this.validatePrepareForDisposalOptions(fence, "persistLocalWrites");
         const context = this.currentMaintenanceContext("persistLocalWrites");
+        if (this.persistingGeneration === context.generation) {
+            throw new SharedFsError(
+                "EINVAL",
+                "persistLocalWrites is already running on this instance"
+            );
+        }
         const deadline = fence.timeout && Date.now() + fence.timeout;
         const step = <T>(promise: Promise<T>) =>
             this.awaitDisposalStep(promise, fence, deadline, context);
         const ledger = this.localWrites ?? new Map();
+        const receipts = this.localChunkReceipts;
         const progress = { confirmedEntries: 0, receiptBatches: 0 };
         // One pass over the ledger; it returns early to start over.
         const pass = async () => {
+            const restart = this.localWritesRestart!.signal;
             // A save arriving during the walk needs its own pass. Even a
             // previously visited node may have moved to another directory.
             const writes = new Map(ledger);
@@ -16046,23 +16068,55 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                     level.push(winner.parentId);
                 }
             }
-            // A removal or a re-put from here on aborts a delivery that may
-            // name it, and the next pass resolves again.
             const joined = this.replicationEvent!;
-            const restart = this.localWritesRestart!.signal;
             const ids = [...writes.keys()];
+            const required = new Set<string>();
+            const found = new Map<string, string>();
+            const settle = (id: string) => {
+                if (ledger.get(id) === writes.get(id)) ledger.delete(id);
+            };
             const refs: Array<
                 DisposalEntryRef & { order: number; size: number }
             > = [];
             for (let i = 0; i < ids.length; ) {
                 const byId = ids
-                    .slice(i, (i += HEAD_QUERY_BATCH))
+                    .slice(i, i + HEAD_QUERY_BATCH)
                     .map((id) => new StringMatch({ key: "id", value: id }));
-                for (const raw of await step(
+                i += byId.length;
+                const rows = await step(
                     this.queryRows([byId.length > 1 ? new Or(byId) : byId[0]])
-                )) {
+                );
+                if (restart.aborted) return;
+                for (const raw of rows) {
+                    const ref = this.disposalEntryRef(raw, raw.kind);
+                    found.set(ref.id, raw.kind);
+                    // A delete or an earlier receipt can have removed a
+                    // chunk from the ledger while its version is pending.
+                    if (raw.kind === "file-version") {
+                        for (const id of this.disposalChunkRefs(raw)) {
+                            required.add(id);
+                            if (writes.has(id)) continue;
+                            const write = writes.get(ref.id)!;
+                            writes.set(id, write);
+                            if (
+                                !ledger.has(id) &&
+                                (receipts.get(id)?.minAcks ?? 0) < fence.minAcks
+                            )
+                                ledger.set(id, write);
+                            ids.push(id);
+                        }
+                    } else if (raw.kind === "file-chunk") {
+                        const receipt = receipts.get(ref.id);
+                        if (
+                            receipt?.hash === ref.hash &&
+                            receipt.minAcks >= fence.minAcks
+                        ) {
+                            settle(ref.id);
+                            continue;
+                        }
+                    }
                     refs.push({
-                        ...this.disposalEntryRef(raw, raw.kind),
+                        ...ref,
                         order:
                             raw.kind === "file-chunk"
                                 ? 0
@@ -16073,13 +16127,16 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                     });
                 }
             }
-            const settle = (ids: string[]) => {
-                for (const id of ids)
-                    if (ledger.get(id) === writes.get(id)) ledger.delete(id);
-            };
-            // Deleted since: nothing left to deliver.
-            const found = new Set(refs.map(({ id }) => id));
-            settle(ids.filter((id) => !found.has(id)));
+            for (const id of receipts.keys())
+                if (!required.has(id)) receipts.delete(id);
+            for (const id of required)
+                if (found.get(id) !== "file-chunk")
+                    throw new SharedFsError(
+                        "EIO",
+                        `Cannot fence current filesystem state: referenced chunk ${id} is missing locally`
+                    );
+            // Deleted and not referenced by any pending version.
+            for (const id of ids) if (!found.has(id)) settle(id);
             refs.sort((a, b) => a.order - b.order);
             for (let start = 0, end = 0; start < refs.length; start = end) {
                 for (
@@ -16119,12 +16176,23 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                     }
                     return;
                 }
-                settle(batch.map(({ id }) => id));
+                if (restart.aborted) return;
+                for (const { id, hash, order } of batch) {
+                    if (order === 0 && required.has(id))
+                        receipts.set(id, { hash, minAcks: fence.minAcks });
+                    settle(id);
+                }
+                // Once all these versions have receipts, their chunks
+                // are no longer dependencies of pending writes.
+                if (refs[start].order === 1 && refs[end]?.order !== 1)
+                    receipts.clear();
             }
         };
         const run = async () => {
+            this.persistingGeneration = context.generation;
             try {
                 while (ledger.size) await pass();
+                receipts.clear();
                 return progress.confirmedEntries;
             } catch (error) {
                 const states = new Map<string, NodeNamingState>();
@@ -16140,6 +16208,9 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                     );
                 }
                 throw new PersistLocalWritesError(error, unacknowledged);
+            } finally {
+                if (this.persistingGeneration === context.generation)
+                    this.persistingGeneration = undefined;
             }
         };
         return this.trackMaintenanceTask(run());

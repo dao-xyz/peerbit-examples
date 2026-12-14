@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Peerbit } from "peerbit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+    FileChunk,
     FileVersion,
     openSharedFs,
     PersistLocalWritesError,
@@ -150,6 +151,114 @@ describe("persistLocalWrites", () => {
         expect(
             await source.persistLocalWrites({ timeout: WAIT_TIMEOUT_MS })
         ).toBe(rewrite + 1);
+    });
+
+    it("refuses a pending version whose chunk is missing, then fences its replacement", async () => {
+        // A fresh address-open has no proven view for automatic repair.
+        // Keep the other writer from observing and repairing the deletion.
+        const { source, sourcePeer, other: writer } = await pair();
+        await source.program.close();
+        const { log, index } = writer.program.entries;
+        const bytes = new TextEncoder().encode("missing");
+        const chunk = new FileChunk({ bytes });
+        const version = await writer.writeFile("/a", bytes);
+        const receipts = vi.spyOn(log, "deliverPersistedEntries");
+        await writer.program.entries.del(chunk.id);
+        expect(
+            await index.get(chunk.id, { local: true, remote: false })
+        ).toBeUndefined();
+        await expect(writer.persistLocalWrites()).rejects.toMatchObject({
+            name: "PersistLocalWritesError",
+            cause: { code: "EIO", message: expect.stringContaining(chunk.id) },
+            unacknowledged: expect.arrayContaining([
+                { id: version.id, path: "/a" },
+            ]),
+        });
+        expect(receipts).not.toHaveBeenCalled();
+        const restored = await writer.program.entries.put(chunk);
+        await open(sourcePeer, "source", writer.address);
+        await writer.persistLocalWrites({ timeout: WAIT_TIMEOUT_MS });
+        expect(receipts.mock.calls[0][0].map((e) => e.hash)).toEqual([
+            restored.entry.hash,
+        ]);
+        expect(writer.pendingLocalWrites().entries).toBe(0);
+    });
+
+    it("fences a chunk replaced during the version receipt without resending unrelated chunks", async () => {
+        const { source } = await pair();
+        const { log } = source.program.entries;
+        const chunk = new FileChunk({ bytes: new TextEncoder().encode("a") });
+        await source.writeFile("/a", chunk.bytes);
+        await source.writeFile("/b", "b");
+        const deliver = log.deliverPersistedEntries.bind(log);
+        let replacement: string | undefined;
+        const receipts = vi
+            .spyOn(log, "deliverPersistedEntries")
+            .mockImplementationOnce(deliver)
+            .mockImplementationOnce(async (...args) => {
+                await deliver(...args);
+                // Both chunks have receipts, but the version call has not returned.
+                replacement = (await source.program.entries.put(chunk)).entry
+                    .hash;
+            });
+        await source.persistLocalWrites({ timeout: WAIT_TIMEOUT_MS });
+        const sent = receipts.mock.calls.flatMap(([entries]) =>
+            entries.map((entry) => entry.hash)
+        );
+        expect(replacement).toBeDefined();
+        expect(sent).toContain(replacement);
+        expect(receipts.mock.calls[0][0]).toHaveLength(2);
+        for (const entry of receipts.mock.calls[0][0]) {
+            expect(sent.filter((h) => h === entry.hash)).toHaveLength(1);
+        }
+    });
+
+    it("requires the same chunk again when resuming at a higher quorum", async () => {
+        const { source } = await pair();
+        await source.writeFile("/a", "a");
+        const { log } = source.program.entries;
+        const stop = new Error("stop before version delivery");
+        const deliver = log.deliverPersistedEntries.bind(log);
+        const receipts = vi
+            .spyOn(log, "deliverPersistedEntries")
+            .mockImplementationOnce(deliver)
+            .mockRejectedValueOnce(stop)
+            .mockRejectedValueOnce(stop);
+        await expect(source.persistLocalWrites()).rejects.toMatchObject({
+            cause: stop,
+        });
+        expect(source.pendingLocalWrites().entries).toBe(2);
+        await expect(
+            source.persistLocalWrites({ minAcks: 2 })
+        ).rejects.toMatchObject({ cause: stop });
+        const [entries, options] = receipts.mock.calls[2];
+        expect(entries[0].hash).toBe(receipts.mock.calls[0][0][0].hash);
+        expect(options?.delivery).toMatchObject({ minAcks: 2 });
+    });
+
+    it("prevents a weaker wait from draining a restarted two-replica wait", async () => {
+        const { source } = await pair();
+        const bytes = new TextEncoder().encode("a");
+        await source.writeFile("/a", bytes);
+        let overlap: unknown;
+        onFirstDelivery(source, async () => {
+            await source.program.entries.put(new FileChunk({ bytes }));
+            overlap = await source
+                .persistLocalWrites({ timeout: WAIT_TIMEOUT_MS })
+                .catch((e) => e);
+            // Stop the restarted delivery without waiting for an absent second peer.
+            vi.spyOn(
+                source.program.entries.log,
+                "deliverPersistedEntries"
+            ).mockRejectedValueOnce(new Error("second peer unavailable"));
+        });
+        await expect(
+            source.persistLocalWrites({ minAcks: 2 })
+        ).rejects.toBeInstanceOf(PersistLocalWritesError);
+        expect(overlap).toMatchObject({ code: "EINVAL" });
+        expect(
+            await source.persistLocalWrites({ timeout: WAIT_TIMEOUT_MS })
+        ).toBe(3);
     });
 
     it("starts over when an entry it holds is deleted under it", async () => {
