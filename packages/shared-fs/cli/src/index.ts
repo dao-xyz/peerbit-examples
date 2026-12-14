@@ -948,7 +948,11 @@ const printPrepareForDisposalResult = (result: PrepareForDisposalResult) => {
             )
         );
     }
-    console.log(chalk.bold.green("safe-to-dispose: true"));
+    console.log(
+        chalk.yellow(
+            "Keep the source and verify offline recovery on the intended replicas before deleting it."
+        )
+    );
 };
 
 const openCliFs = async (

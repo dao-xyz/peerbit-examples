@@ -1128,7 +1128,7 @@ export type PrepareForDisposalOptions = {
 };
 
 export type PrepareForDisposalResult = {
-    /** True only after every entry in the captured closure reached quorum. */
+    /** Each captured entry reached quorum. Verify offline recovery separately before deleting the source. */
     safeToDispose: true;
     guarantee: "persisted-per-entry";
     minAcksPerEntry: number;

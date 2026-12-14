@@ -663,7 +663,7 @@ that stay saved here with no receipt; 130 a second request stopped it, or a
 shutdown signal while it was starting, once it held its state directory. 1 is
 kept over 70, 75 and 130, 70 over 75 and 130, and 75 over 130. Unlike
 `prepare-disposal`, it fences only this session's own writes, while other
-writers keep writing; retire a machine with `prepare-disposal`.
+writers keep writing. [Check recovery separately](#safely-dispose-of-a-machine).
 
 ## Run a mount under a supervisor
 
@@ -795,15 +795,24 @@ process that is gone.
 
 ## Safely dispose of a machine
 
-Stop mounted writes, wait for persisted delivery, and only then dispose of the
-machine or delete its local Peerbit state:
+**Keep the source until you verify offline recovery.** A successful exit and
+`safeToDispose: true` in JSON report per-entry receipts. A replica can persist
+a signed chunk yet fail to read a file that uses it after a concurrent GC
+deletion. Even a successful read on the source misses this problem.
+
+Stop writes and trust changes, then request receipts.
 
 ```bash
 # In the original mount terminal, send Ctrl-C/SIGTERM and wait for
 # `peerbit-fs mount` to finish its clean shutdown.
 peerbit-fs prepare-disposal "$ADDRESS" --min-acks 1
-# Only after both commands exit successfully, dispose of the machine or its state.
+# Keep the source intact during recovery checks.
 ```
+
+Reopen each intended recovery replica in isolation with remote fetching
+disabled. Compare the expected names, conflict heads, exact file versions,
+bytes and writer permissions. If a check fails or you cannot verify a
+complete recovery copy, retain the source.
 
 `peerbit-fs unmount "$MOUNTPOINT"` (Linux and macOS) detaches the OS
 mountpoint, and the `peerbit-fs mount` process serving it then stops as on
@@ -847,8 +856,8 @@ barrier fails closed instead of claiming disposal safety.
 
 The portable process-crash campaign kills all three authenticated replica
 instances without graceful shutdown after `minAcks: 2`, deletes the source, and
-reopens each custodian alone. That verifies the application-crash path on the
-tested disk backend. A literal power-cut claim still requires a VM or hardware
+reopens each custodian alone. This checks that workload on the tested disk
+backend. A literal power-cut claim still requires a VM or hardware
 fault campaign with explicit filesystem and controller-cache semantics.
 
 ## macOS from this repo
