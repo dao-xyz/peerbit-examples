@@ -5582,14 +5582,29 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
         }
     }
 
-    /** Index-only presence probe: never resolves document bytes. */
-    private async hasDocument(id: string): Promise<boolean> {
-        const result = await this.entries.index.get(id, {
-            local: true,
-            remote: false,
-            resolve: false,
+    /** Check local presence without loading a log entry or its payload. */
+    private hasLocalRow(query: Query[]) {
+        return this.readLocalIndex(query, { id: true }, async (probe) => {
+            if ((await probe.next(1)).length > 0) return true;
+            if (probe.done() !== true) {
+                throw new SharedFsError(
+                    "EIO",
+                    "Incomplete local presence check"
+                );
+            }
+            return false;
         });
-        return result != null;
+    }
+
+    private hasDocument(id: string) {
+        return this.hasLocalRow([new StringMatch({ key: "id", value: id })]);
+    }
+
+    private hasChunkReference(id: string) {
+        return this.hasLocalRow([
+            new StringMatch({ key: "kind", value: "file-version" }),
+            new StringMatch({ key: "chunkRefs", value: id }),
+        ]);
     }
 
     // ------------------------------------------------------------------
@@ -17346,27 +17361,9 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
                         if (!this.verifyChunk(value, value.id)) {
                             continue;
                         }
-                        const iterator = this.entries.index.iterate(
-                            {
-                                query: [
-                                    new StringMatch({
-                                        key: "kind",
-                                        value: "file-version",
-                                    }),
-                                    new StringMatch({
-                                        key: "chunkRefs",
-                                        value: value.id,
-                                    }),
-                                ],
-                            },
-                            { local: true, remote: false, resolve: false }
+                        const referenced = await this.hasChunkReference(
+                            value.id
                         );
-                        let referenced: boolean;
-                        try {
-                            referenced = (await iterator.next(1)).length > 0;
-                        } finally {
-                            await (iterator as any).close?.();
-                        }
                         if (
                             referenced &&
                             this.guardLifecycleActive(guardGeneration)
@@ -19509,27 +19506,7 @@ export class SharedFileSystem extends Program<SharedFsOpenArgs> {
             CHUNK_IO_CONCURRENCY,
             async (row) => {
                 if (context) this.throwIfMaintenanceInactive(context);
-                const iterator = this.entries.index.iterate(
-                    {
-                        query: [
-                            new StringMatch({
-                                key: "kind",
-                                value: "file-version",
-                            }),
-                            new StringMatch({
-                                key: "chunkRefs",
-                                value: row.id,
-                            }),
-                        ],
-                    },
-                    { local: true, remote: false, resolve: false }
-                );
-                let referenced: boolean;
-                try {
-                    referenced = (await iterator.next(1)).length > 0;
-                } finally {
-                    await (iterator as any).close?.();
-                }
+                const referenced = await this.hasChunkReference(row.id);
                 if (context) this.throwIfMaintenanceInactive(context);
                 if (!referenced) {
                     orphaned.set(row.id, row);
