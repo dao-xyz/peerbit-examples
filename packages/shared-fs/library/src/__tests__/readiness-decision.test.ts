@@ -1100,15 +1100,19 @@ describe("readiness decision (PR-3 commit 4, in-process)", () => {
                 snapshot: { disabled: true },
             }),
         };
-        await waitUntil(() =>
+        const runtime = runtimeOf(joiner.fs);
+        await runtime.whenStarted();
+        // Before discovery, "no-peer" can precede a confirmation attempt
+        // for the persisted replica. Measure idle timers after discovery.
+        await waitUntil(() => {
+            expect(runtime.debug().coordinator?.discovered).toBe(true);
             expect(readinessOf(joiner.fs)).toMatchObject({
                 state: "no-peer",
                 satisfied: false,
                 required: [],
                 contained: [],
-            })
-        );
-        const runtime = runtimeOf(joiner.fs);
+            });
+        });
         const settledDebug = runtime.debug();
         expect(settledDebug.armedTimers).toBe(0);
         expect(settledDebug.coordinator).toMatchObject({
