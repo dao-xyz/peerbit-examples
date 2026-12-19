@@ -325,11 +325,32 @@ type InLogVerdict =
     | IndexedVerdict
     | { kind: "lie"; detail: string };
 
+// Each hasNext iterator can flush the same pending index writes during sync.
+// Bound overlapping flushes independently of the size of the pull batch.
+const CHECKS_PER_BATCH = 8;
+
+const classifyHeads = async <V>(
+    heads: readonly string[],
+    check: (head: string) => Promise<V>
+): Promise<V[]> => {
+    const verdicts = new Array<V>(heads.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < heads.length) {
+            const i = next++;
+            verdicts[i] = await check(heads[i]);
+        }
+    };
+    await Promise.all(
+        Array.from({ length: Math.min(CHECKS_PER_BATCH, heads.length) }, worker)
+    );
+    return verdicts;
+};
+
 /**
- * Classifies pending hashes of one scope before and after a pull. Lookups of
- * one call run concurrently (one batch, at most 256 hashes). A port that
- * throws makes that hash `unknown`. Verdicts come back in the order of the
- * heads.
+ * Classifies pending hashes of one scope before and after a pull. A port
+ * that throws makes that hash `unknown`. Verdicts come back in the order
+ * of the heads.
  */
 export class Explainer {
     constructor(readonly ports: ExplainPorts) {}
@@ -343,7 +364,7 @@ export class Explainer {
      * write is still pending).
      */
     beforePull(heads: readonly string[]): Promise<BeforePullVerdict[]> {
-        return Promise.all(heads.map((head) => this.before(head)));
+        return classifyHeads(heads, (head) => this.before(head));
     }
 
     /**
@@ -357,8 +378,8 @@ export class Explainer {
         heads: readonly string[],
         rejections: ReadonlyMap<string, Rejection>
     ): Promise<AfterPullVerdict[]> {
-        return Promise.all(
-            heads.map((head) => this.after(head, rejections.get(head)))
+        return classifyHeads(heads, (head) =>
+            this.after(head, rejections.get(head))
         );
     }
 

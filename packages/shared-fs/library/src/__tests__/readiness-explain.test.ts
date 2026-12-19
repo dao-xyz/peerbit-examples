@@ -372,26 +372,55 @@ describe("readiness explain", () => {
         }
     });
 
-    it("runs the lookups of one call concurrently", async () => {
-        let release!: () => void;
-        const gate = new Promise<void>((resolve) => (release = resolve));
-        let started = 0;
-        const explainer = new Explainer({
-            hasNext: async () => {
-                started++;
-                await gate;
-                return false;
-            },
-            inspect: async () => undefined,
-            readHead: async () => undefined,
-        });
-        const heads = Array.from({ length: PULL_BATCH }, (_, i) => `h${i}`);
-        const verdicts = explainer.beforePull(heads);
-        await Promise.resolve();
-        expect(started).toBe(PULL_BATCH);
-        release();
-        expect((await verdicts).every((v) => v.kind === "pull")).toBe(true);
-    });
+    it.each(["beforePull", "afterPull"] as const)(
+        "%s bounds concurrent checks and preserves order across delays and failures",
+        async (pass) => {
+            const heads = Array.from({ length: PULL_BATCH }, (_, i) => `h${i}`);
+            const last = heads[heads.length - 1];
+            const started: string[] = [];
+            let active = 0;
+            let peak = 0;
+            const explainer = new Explainer({
+                hasNext: async (head) => {
+                    started.push(head);
+                    peak = Math.max(peak, ++active);
+                    return false;
+                },
+                inspect: async (head) => {
+                    // Finish the first lookup after its neighbors.
+                    if (head === heads[0]) await Promise.resolve();
+                    active--;
+                    if (head === "h17") throw new Error("lookup failed");
+                    if (head === last) return undefined;
+                    return { kind: "not-row", detail: head };
+                },
+                readHead: async () => undefined,
+            });
+            const verdicts =
+                pass === "beforePull"
+                    ? await explainer.beforePull(heads)
+                    : await explainer.afterPull(
+                          heads,
+                          rejected("structure", last)
+                      );
+            expect(peak).toBe(8);
+            expect(started).toEqual(heads);
+            expect(active).toBe(0);
+            expect(verdicts).toEqual(
+                heads.map((head) => {
+                    if (head === "h17") return { kind: "unknown" };
+                    if (head === last)
+                        return pass === "beforePull"
+                            ? { kind: "pull" }
+                            : {
+                                  kind: "explained",
+                                  reason: "rejected-structure",
+                              };
+                    return { kind: "lie", detail: head };
+                })
+            );
+        }
+    );
 
     it("newestWinsIgnores is the strict comparison", () => {
         expect(newestWinsIgnores(5n, 4n)).toBe(true);
