@@ -1,5 +1,15 @@
 # @peerbit/shared-fs
 
+## 0.20.1
+
+### Patch Changes
+
+- 2815895: Limit concurrent local index lookups during write readiness checks to reduce memory use when joining a busy workspace.
+- 0788372: Make persistLocalWrites reject a pending version with a missing chunk and require a new receipt if the chunk is replaced during delivery. Overlapping calls on one instance now reject with EINVAL so a weaker wait cannot drain a stronger one.
+- 13db170: Check local chunk and version references without loading their payloads during garbage collection and recovery. An incomplete index read stops the check before a chunk can be treated as unreferenced.
+- 5bac855: Recheck the file name and parent directories when a new save arrives during persistLocalWrites. This includes saves after another writer moves the file.
+- ce79505: The CLI now asks you to verify offline recovery before deleting the source. Clarify that safeToDispose reports per-entry persistence. The JSON result is unchanged.
+
 ## 0.20.0
 
 ### Minor Changes

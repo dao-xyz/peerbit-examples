@@ -1,5 +1,17 @@
 # @peerbit/shared-fs-cli
 
+## 0.20.1
+
+### Patch Changes
+
+- ce79505: The CLI now asks you to verify offline recovery before deleting the source. Clarify that safeToDispose reports per-entry persistence. The JSON result is unchanged.
+- Updated dependencies [2815895]
+- Updated dependencies [0788372]
+- Updated dependencies [13db170]
+- Updated dependencies [5bac855]
+- Updated dependencies [ce79505]
+    - @peerbit/shared-fs@0.20.1
+
 ## 0.20.0
 
 ### Minor Changes
